@@ -1,0 +1,142 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFormation template for IAM Users, Groups, and Secrets Manager for temporary passwords (GitSync enabled).'
+
+Parameters:
+  RepositoryBranch:
+    Type: String
+    Description: Branch name for GitSync
+    Default: main
+
+Resources:
+  # SINGLE PASSWORD SECRET - Same password for all users  
+  # Create a single Secrets Manager secret that will store one temporary password
+  # This same password will be assigned to all three IAM users (s3-user, ec2-user1, ec2-user2)
+  # The GenerateSecretString property automatically creates a random password at stack creation
+  CommonTempPassword:
+    Type: 'AWS::SecretsManager::Secret'
+    Properties:
+      Name: 'common-temp-password'        # Unique name for the secret in Secrets Manager
+      Description: 'Common temporary password assigned to all IAM users (s3-user, ec2-user1, ec2-user2)'
+      GenerateSecretString:
+        PasswordLength: 16                 # Generate a 16-character password
+        ExcludeCharacters: '"@/\'          # Exclude these special characters to avoid escaping issues
+        RequireEachIncludedType: true      # Ensure at least one uppercase, lowercase, digit, and special character
+
+  # IAM GROUPS - Define permission sets
+  # ============================================================================
+
+  # S3 User Group - Contains permissions for S3 operations
+  # Users in this group can list S3 buckets and view bucket contents
+  S3UserGroup:
+    Type: 'AWS::IAM::Group'
+    Properties:
+      GroupName: 'S3UserGroup'
+      Policies:
+        - PolicyName: 'S3ListAccessPolicy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: 'Allow'              # Allow the following actions
+                Action:
+                  - 's3:ListAllMyBuckets'   # List all S3 buckets in the account
+                  - 's3:ListBucket'         # List objects within a specific bucket
+                  - 's3:GetBucketLocation'  # Get the AWS region where a bucket is stored
+                Resource: '*'               # Apply to all S3 resources
+
+  # EC2 User Group - Contains base EC2 permissions
+  # Users in this group can describe and create EC2 instances by default
+  EC2UserGroup:
+    Type: 'AWS::IAM::Group'
+    Properties:
+      GroupName: 'EC2UserGroup'
+      Policies:
+        - PolicyName: 'EC2AccessPolicy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: 'Allow'              # Allow the following actions
+                Action:
+                  - 'ec2:DescribeInstances'  # View information about EC2 instances (list instances)
+                  - 'ec2:RunInstances'       # Launch new EC2 instances
+                Resource: '*'               # Apply to all EC2 resources
+
+  # IAM USERS - All using the SAME temp password from CommonTempPassword
+  # ============================================================================
+
+  # IAM User: s3-user - Member of S3UserGroup only
+  # This user can only perform S3 list operations based on group policy
+  S3User:
+    Type: 'AWS::IAM::User'
+    DependsOn: CommonTempPassword          # Wait for the secret to be created before referencing it
+    Properties:
+      UserName: 's3-user'                  # Login username for AWS Console access
+      Groups:
+        - !Ref S3UserGroup                 # Add user to S3 group for S3 permissions
+      LoginProfile:
+        Password: '{{resolve:secretsmanager:common-temp-password:SecretString}}'  # Reference the common secret
+        PasswordResetRequired: true        # Force user to change password on first login
+
+  # IAM User: ec2-user1 - Member of EC2UserGroup only
+  # This user can describe and create EC2 instances based on group policy
+  EC2User1:
+    Type: 'AWS::IAM::User'
+    DependsOn: CommonTempPassword          # Wait for the secret to be created before referencing it
+    Properties:
+      UserName: 'ec2-user1'                # Login username for AWS Console access
+      Groups:
+        - !Ref EC2UserGroup                # Add user to EC2 group for EC2 permissions
+      LoginProfile:
+        Password: '{{resolve:secretsmanager:common-temp-password:SecretString}}'  # Reference the common secret
+        PasswordResetRequired: true        # Force user to change password on first login
+
+  # IAM User: ec2-user2 - Member of EC2UserGroup with additional restrictions
+  # This user can only describe EC2 instances but CANNOT create new ones
+  EC2User2:
+    Type: 'AWS::IAM::User'
+    DependsOn: CommonTempPassword          # Wait for the secret to be created before referencing it
+    Properties:
+      UserName: 'ec2-user2'                # Login username for AWS Console access
+      Groups:
+        - !Ref EC2UserGroup                # Add user to EC2 group (inherits DescribeInstances but also RunInstances)
+      LoginProfile:
+        Password: '{{resolve:secretsmanager:common-temp-password:SecretString}}'  # Reference the common secret
+        PasswordResetRequired: true        # Force user to change password on first login
+
+  # ATTACHED POLICIES - Individual user restrictions
+  # ============================================================================
+
+  # Specific deny policy attached directly to ec2-user2
+  # This overrides the allow permission from EC2UserGroup for RunInstances action
+  # Result: ec2-user2 can describe instances but cannot launch new ones
+  DenyEC2CreatePolicyForUser2:
+    Type: 'AWS::IAM::UserPolicy'           # Inline policy attached directly to a specific user
+    Properties:
+      UserName: !Ref EC2User2              # Attach this policy to ec2-user2
+      PolicyName: 'DenyRunInstancesPolicy'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Deny'                 # Deny takes precedence over Allow when both exist
+            Action:
+              - 'ec2:RunInstances'         # Specifically block the permission to launch EC2 instances
+            Resource: '*'                 # Apply to all EC2 resources
+
+# OUTPUTS - Display important information after stack creation
+# ============================================================================
+
+Outputs:
+  # Output the ARN of the common secret for reference
+  # Applications or scripts can use this ARN to retrieve the password
+  CommonPasswordSecretArn:
+    Description: 'ARN of the secret containing the common temporary password assigned to all users'
+    Value: !Ref CommonTempPassword
+  
+  # Output the secret name to easily retrieve the password from AWS Secrets Manager
+  CommonPasswordSecretName:
+    Description: 'Name of the secret containing the common temporary password (use this to retrieve the password)'
+    Value: 'common-temp-password'
+  
+  # Output list of all users that share the same password
+  UsersWithCommonPassword:
+    Description: 'List of IAM users that share the same temporary password'
+    Value: 's3-user, ec2-user1, ec2-user2'
